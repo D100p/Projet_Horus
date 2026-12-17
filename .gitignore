@@ -1,7 +1,32 @@
-.venv
+# --- Environnement Python ---
+.venv/
 __pycache__/
-vscode/
-image_victime
+*.pyc
 .vscode/
-pi_profile.json
+
+# --- Vidéos (ne jamais pousser sur GitHub) ---
+*.mp4
+*.avi
+*.mov
+*.mkv
 video_test.mp4
+video2.mp4
+Video_test_final.mp4
+
+# --- Données générées / locales ---
+image_victime/
+captures/
+logs/
+pi_profile.json
+runs/
+checkpoints/
+out/
+
+# --- Fichiers sensibles ---
+rpi5/mail/mail_config.json
+rpi5/config.json
+*.env
+
+# --- OS ---
+.DS_Store
+Thumbs.db

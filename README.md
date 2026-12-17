@@ -1,263 +1,313 @@
-# Détection d'objets temps réel — YOLO26n sur Raspberry Pi 5
+# Projet Horus — Détection de victimes par drone (Raspberry Pi 5)
 
-Détection YOLO26n sur webcam USB, en Python, avec ONNX Runtime (ou NCNN en option) :
-- modèle COCO d'origine (80 classes), ou
-- modèle **fine-tuné sur HERIDAL** (détection de personnes vues de drone).
+Système de détection de personnes en détresse depuis un drone, avec envoi d'alertes
+par mail (photo + données GPS) et interface de suivi des victimes secourues.
 
-Le pré-traitement (letterbox / stretch, normalisation) et le post-traitement
-(décodage, NMS) sont écrits à la main en NumPy dans
-[`yolo_pi/processing.py`](yolo_pi/processing.py) — résultats identiques à ceux
-d'Ultralytics, au pixel près. YOLOv8n reste supporté (même format de sortie).
+Le projet utilise **YOLO** (YOLO26n / YOLOv8n) pour détecter les personnes depuis
+la caméra du drone, un **GPS** pour géolocaliser chaque victime, et un système de
+**mail automatique** pour transmettre les alertes en temps réel.
 
-## Structure
+---
+
+## Structure du projet
 
 ```
-detect.py              programme principal (Pi, console, sans écran)
-mac_demo.py            interface fenêtre temps réel (Mac), avec émulation du Pi 5
-benchmark.py           FPS moyens sur 100 frames + temps par étape
-train.py               fine-tuning (ex. HERIDAL) + export ONNX dans models/
-yolo_pi/
-  processing.py        letterbox/stretch + normalisation, décodage + NMS
-  backends.py          ONNX Runtime (défaut) ou NCNN ; lit noms de classes et famille du modèle
-  detector.py          pipeline complet avec chrono par étape
-  camera.py            capture dans un thread (toujours la dernière frame)
-  draw.py              boîtes + labels
-  pi_emulation.py      temps du Pi 5 et cadencement (mac_demo)
-  memory.py            plafond de RAM (mac_demo)
-  coco.py              noms des 80 classes COCO (repli)
-models/                modèles exportés (.onnx, *_ncnn_model_*/)
+Projet_Horus/
+├── README.md                  ← ce fichier
+├── .gitignore                 ← vidéos et fichiers sensibles ignorés
+├── CAO                        ← lien vers la CAO du support drone (Onshape)
+├── models/                    ← modèles YOLO partagés (.onnx, .pt)
+├── yolo_pi/                   ← bibliothèque de détection (caméra, inférence, NMS…)
+├── requirements.txt           ← dépendances Python de base (PC)
+├── requirements-pi.txt        ← dépendances pour le Raspberry Pi (CSI)
+├── requirements-export.txt    ← dépendances pour exporter les modèles (PC avec GPU)
+│
+├── rpi5/                      ══ CODE EMBARQUÉ SUR LE RASPBERRY PI 5 ══
+│   ├── drone_victimes.py      ← programme principal (détection + victimes + mail)
+│   ├── main.py                ← version simplifiée (alerte basique)
+│   ├── alert.py               ← envoi de mail + upload Google Drive
+│   ├── config.json            ← identifiants mail et Drive (ignoré par git)
+│   ├── filter.py              ← filtre "personnes" (classe 0 COCO)
+│   ├── victims/               ← suivi des victimes (GPS, visuel, photo, mail)
+│   ├── yolo_pi/               ← copie locale de la bibliothèque de détection
+│   ├── models/                ← modèles locaux pour le Pi
+│   ├── mail/mail_config.json  ← identifiants mail (ignoré par git)
+│   ├── deploy/                ← service systemd (démarrage auto au boot)
+│   ├── requirements.txt       ← pip install sur le Pi
+│   └── README.md              ← doc détaillée du dossier rpi5
+│
+├── simulation/                ══ TESTS SUR ORDINATEUR (PC / Mac) ══
+│   ├── demo_webcam.py         ← démo temps réel avec webcam (émulation Pi 5)
+│   ├── demo_video.py          ← démo sur fichier vidéo MP4
+│   ├── detect.py              ← détection console (sans fenêtre)
+│   ├── benchmark.py           ← mesure des FPS et latence
+│   ├── check_camera.py        ← test de la caméra
+│   ├── train.py               ← fine-tuning YOLO sur dataset HERIDAL
+│   ├── train_monitor.py       ← monitoring TensorBoard de l'entraînement
+│   ├── enhance_detection.py   ← fusion des détections (rotations)
+│   ├── enhance_detection_v2.py ← version optimisée (threads parallèles)
+│   ├── filter.py              ← filtre "personnes"
+│   ├── photo_mail.py          ← test d'envoi de mail avec photo + GPS
+│   └── pi_profile.json        ← profil de performance mesuré sur le Pi
+│
+└── gestion_donnees/           ══ GESTION DES VICTIMES (application + mail) ══
+    ├── appli/
+    │   ├── appli_victime.py   ← interface graphique de suivi des victimes
+    │   └── img/               ← icônes de l'application
+    └── mail/
+        ├── mail.py            ← extraction des pièces jointes d'un mail (.eml)
+        ├── envoi_mail.py      ← envoi de mail avec photo + JSON
+        └── connexion_mail.py  ← connexion IMAP et téléchargement des mails
 ```
 
-## 1. Exporter le modèle COCO
+---
 
-À faire **sur ton Mac/PC** (PyTorch est lourd et inutile sur le Pi) :
+## Deux modes d'utilisation
+
+| Mode | Dossier | Matériel | Usage |
+|---|---|---|---|
+| **Sur le drone (RPi5)** | `rpi5/` | Raspberry Pi 5 + caméra CSI + GPS | Détection embarquée, alertes mail automatiques |
+| **Sur ordinateur (test)** | `simulation/` | PC / Mac + webcam | Développement, tests, démos avec émulation Pi 5 |
+| **Suivi des victimes** | `gestion_donnees/` | N'importe quel PC | Interface graphique de gestion des alertes reçues |
+
+---
+
+## 1. Utilisation sur ordinateur (tests et développement)
+
+### Installation
 
 ```bash
-python3 -m venv .venv && source .venv/bin/activate
-pip install -r requirements-export.txt
+# Créer un environnement virtuel
+python3 -m venv .venv
+source .venv/bin/activate        # Linux/Mac
+# .\.venv\Scripts\activate.bat   # Windows
 
-mkdir -p models && cd models
-yolo export model=yolo26n.pt format=onnx              # -> yolo26n.onnx (640x640)
-mv yolo26n.onnx yolo26n_640.onnx
-yolo export model=yolo26n.pt format=onnx imgsz=320    # 320x320, ~4x moins de calcul
-mv yolo26n.onnx yolo26n_320.onnx
-
-# Optionnel : NCNN, le plus rapide sur CPU ARM
-yolo export model=yolo26n.pt format=ncnn imgsz=320
-mv yolo26n_ncnn_model yolo26n_ncnn_model_320
-cd ..
-```
-
-Sur Windows:
-python3 -m venv .venv && .\.venv\Scripts\activate.bat
-
-
-
-(Pour YOLOv8n : mêmes commandes avec `yolov8n.pt`, ex. `yolo export model=yolov8n.pt format=onnx`.)
-
-Les poids sont téléchargés automatiquement au premier export. La taille d'entrée et
-les noms des classes sont enregistrés dans le modèle : le programme les lit tout seul.
-
-## 2. Fine-tuning sur HERIDAL (personnes vues de drone)
-
-Dataset : [Roboflow – HERIDAL Human Detection](https://universe.roboflow.com/drone-internship/heridal-human-detection)
-(CC BY 4.0), téléchargé au format YOLOv8/YOLO26 dans
-`Heridal Human Detection.v14i.yolo26/`.
-
-```bash
-python train.py --data "Heridal Human Detection.v14i.yolo26/data.yaml" --model models/yolo26n.pt --epochs 100 --name heridal
-# -> runs/heridal/ (courbes, poids) et models/heridal_640.onnx
-```
-
-Sur un Mac Apple Silicon (GPU `mps`), une epoch prend environ 1 min ; l'arrêt
-anticipé (`--patience 30`) coupe l'entraînement s'il ne progresse plus. Sur Colab
-(GPU NVIDIA), c'est plus rapide.
-
-Suivi pendant l'entraînement ([`train_monitor.py`](train_monitor.py)) :
-
-```bash
-tensorboard --logdir runs/tensorboard      # puis http://localhost:6006
-```
-
-- **Scalars** : pertes train/val, mAP50, mAP50-95, précision, rappel, learning rate,
-  `best/map50` (record courant).
-- **Images**, à chaque epoch, sur 6 images de validation fixes :
-  `exemples/vue_complete` (vérité terrain en vert, prédictions en rouge avec score)
-  et `exemples/zoom_personnes` (zoom x4 sur chaque personne ; cadre vert = trouvée,
-  rouge = ratée). Seuil d'affichage 0.15 pour voir les détections émerger tôt.
-- **Meilleur checkpoint** : `checkpoints/heridal_best.pt` est remplacé à chaque fois
-  que le mAP50 bat son record (`checkpoints/heridal_best.json` : epoch et scores).
-  C'est ce fichier qui est exporté en ONNX à la fin. Autre critère :
-  `--best-metric map50-95` ou `--best-metric recall`.
-
-Ce qu'il faut savoir sur ce dataset (analysé) :
-
-- 2685 images (2212 train / 316 valid / 157 test), une classe `human`.
-- Roboflow a **étiré** les photos d'origine (4000x3000) en **640x640**. Il faut donc
-  utiliser **`--resize stretch`** à l'inférence, pour que les personnes aient la même
-  forme qu'à l'entraînement.
-- Les personnes y font **~11 px de médiane** : c'est très petit. On reste en **640**
-  (en 320, 90 % d'entre elles feraient moins de 8 px). Pour faire mieux, il faudrait
-  retélécharger le dataset **sans redimensionnement** et travailler par tuiles.
-
-## 3. Installer sur le Raspberry Pi 5
-
-Copie le projet sur le Pi (avec `models/`, sans `.venv` ni le dataset) :
-
-```bash
-rsync -av --exclude .venv --exclude runs --exclude "Heridal*" ./ pi@raspberrypi.local:~/yolo/
-```
-
-Raspberry Pi OS 64 bits (Bookworm). Tous les paquets existent en wheel précompilée
-pour aarch64, rien à compiler.
-
-**Caméra CSI (nappe plate, Pi Camera Module)** — Picamera2 s'installe par apt, le
-venv doit donc voir les paquets système :
-
-```bash
-cd ~/yolo
-rpicam-hello --list-cameras                  # la caméra doit être listée (ex. imx708)
-sudo apt install -y python3-picamera2 python3-opencv python3-numpy
-python3 -m venv --system-site-packages .venv && source .venv/bin/activate
-pip install -r requirements-pi.txt           # onnxruntime + psutil seulement
-python check_camera.py                       # type, résolution, FPS de capture, photo test_camera.jpg
-```
-
-**Webcam USB** :
-
-```bash
-cd ~/yolo
-python3 -m venv .venv && source .venv/bin/activate
+# Installer les dépendances
 pip install -r requirements.txt
-sudo apt install -y v4l-utils
-v4l2-ctl --list-devices                     # trouve /dev/videoN
-v4l2-ctl -d /dev/video0 --list-formats-ext  # vérifie que MJPG est proposé
-python check_camera.py --camera 0
+
+# Pour afficher les fenêtres vidéo (remplace opencv-headless)
+pip uninstall -y opencv-python-headless
+pip install opencv-python
 ```
 
-`--camera auto` (défaut partout) prend la caméra CSI si Picamera2 en trouve une,
-sinon la caméra OpenCV n°0. On peut forcer `--camera csi` ou `--camera 1`.
-
-Conseil : mets un dissipateur/ventilateur (Active Cooler). Sous charge continue,
-le Pi 5 sans refroidissement baisse sa fréquence et les FPS chutent.
-
-## 4. Lancer
+### Lancer une démo avec la webcam
 
 ```bash
+cd simulation/
+python demo_webcam.py                          # émulation Pi 5 (par défaut)
+python demo_webcam.py --no-pi                  # pleine vitesse du PC
+python demo_webcam.py --pi-profile pi_profile.json   # avec tes vraies mesures Pi
+python demo_webcam.py --models ../models/yolo26n_640.onnx ../models/yolo26n_320.onnx
+```
+
+**Contrôles clavier :** `m` = changer de modèle · `p` = activer/désactiver émulation Pi · `s` = capture d'écran · `q` = quitter
+
+### Lancer une démo sur une vidéo
+
+```bash
+cd simulation/
+python demo_video.py --video ma_video.mp4           # émulation Pi 5
+python demo_video.py --video ma_video.mp4 --no-pi   # pleine vitesse
+python demo_video.py --video ma_video.mp4 --loop   # boucle infinie
+```
+
+**Contrôles :** `espace` = pause · `m` = modèle · `p` = mode Pi · `s` = capture · `q` = quitter
+
+### Détection console (sans fenêtre)
+
+```bash
+cd simulation/
+python detect.py --model ../models/yolo26n_640.onnx --camera 0
+python detect.py --model ../models/yolo26n_320.onnx --conf 0.4 --save-dir out
+```
+
+### Benchmark (mesurer les performances)
+
+```bash
+cd simulation/
+python benchmark.py --model ../models/yolo26n_640.onnx --source image
+python benchmark.py --model ../models/yolo26n_320.onnx --source camera
+# Sur le Pi, enregistrer le profil pour l'émulation :
+python benchmark.py --model ../models/yolo26n_640.onnx --save-profile pi_profile.json
+```
+
+### Entraîner un modèle personnalisé (fine-tuning HERIDAL)
+
+```bash
+# Sur PC avec GPU (ou Google Colab)
+cd simulation/
+pip install -r ../requirements-export.txt
+python train.py --data "Heridal Human Detection.v14i.yolo26/data.yaml" \
+    --model ../models/yolo26n.pt --epochs 100 --name heridal
+```
+
+---
+
+## 2. Utilisation sur le Raspberry Pi 5 (drone)
+
+### Installation sur le Pi
+
+```bash
+# Paquets système
+sudo apt install -y python3-picamera2 python3-opencv python3-numpy python3-pil \
+    gpsd gpsd-clients jq rclone
+
+# Environnement virtuel avec accès aux paquets système
+python3 -m venv --system-site-packages .venv
+source .venv/bin/activate
+pip install -r rpi5/requirements.txt
+
+# Vérifier la caméra
+cd rpi5/
+python check_camera.py
+```
+
+### Configuration du mail (obligatoire pour les alertes)
+
+Crée le fichier `rpi5/mail/mail_config.json` (ignoré par git) :
+
+```json
+{
+  "user": "ton_email@gmail.com",
+  "password": "mot_de_passe_application",
+  "to": "destinataire@gmail.com"
+}
+```
+
+> Le mot de passe doit être un **mot de passe d'application** Google (pas le mot de passe du compte).
+> Voir : [https://myaccount.google.com/apppasswords](https://myaccount.google.com/apppasswords)
+
+### Lancer le programme embarqué
+
+```bash
+cd rpi5/
 source .venv/bin/activate
 
-# Modèle COCO 640x640, caméra 0, seuil 0.25 (défauts)
-python detect.py
+# Programme complet (recommandé) : détection + GPS + mail pour chaque nouvelle victime
+python drone_victimes.py --gps /dev/serial0 --gps-configure --agl 30
 
-# Modèle HERIDAL fine-tuné
-python detect.py --model models/heridal_640.onnx --resize stretch --conf 0.3
+# Version simplifiée : alerte mail + Drive quand une nouvelle personne apparaît
+python main.py --model models/yolo26n_320.onnx --conf 0.35
 
-# 320x320, plus rapide (objets proches seulement)
-python detect.py --model models/yolo26n_320.onnx --conf 0.4
-
-# Sauvegarder 1 image annotée sur 10, seulement s'il y a des détections
-python detect.py --save-dir out --save-every 10 --save-only-detections
-
-# Backend NCNN (taille lue dans metadata.yaml)
-python detect.py --model models/yolo26n_ncnn_model_320
+# Test sur PC avec une vidéo (sans GPS)
+python drone_victimes.py --camera video_test.mp4 --gps none --max-frames 300
 ```
 
-Sortie console (une ligne par frame) :
-
-```
-[    42]   7.3 FPS | pre   5.1 ms  inf  126.4 ms  post  4.9 ms | 2 obj | human 0.71 [120,40,140,70], human 0.52 [400,300,415,330]
-```
-
-Options principales (`python detect.py -h` pour tout voir) :
-
-| Option | Rôle | Défaut |
-|---|---|---|
-| `--model` | `.onnx` ou dossier `*_ncnn_model*` | `models/yolo26n_640.onnx` |
-| `--resize` | `letterbox` (poids COCO) ou `stretch` (dataset Roboflow étiré, HERIDAL) | `letterbox` |
-| `--conf` / `--iou` | seuils de confiance / NMS | 0.25 / 0.45 |
-| `--camera` | `auto`, `csi`, index OpenCV, `/dev/videoN` ou fichier vidéo | `auto` |
-| `--cam-width/--cam-height` | résolution demandée à la caméra | 640x480 |
-| `--save-dir`, `--save-every`, `--save-only-detections` | sauvegarde des images annotées | off |
-| `--show` | fenêtre vidéo (nécessite un écran et `opencv-python` au lieu de `-headless`) | off |
-| `--threads` | threads d'inférence | 4 |
-
-`Ctrl+C` arrête proprement.
-
-## 5. Tester sur Mac avec une fenêtre
+### Démarrage automatique au boot (systemd)
 
 ```bash
-source .venv/bin/activate
-pip install -r requirements.txt
-pip uninstall -y opencv-python-headless && pip install opencv-python   # version avec fenêtres
-python mac_demo.py                                                    # COCO 640 + 320
-python mac_demo.py --models models/heridal_640.onnx --resize stretch  # modèle HERIDAL
+cd rpi5/
+sudo bash deploy/install_service.sh
+journalctl -u drone-victimes -f    # voir les logs en direct
 ```
 
-- curseur **conf %** : seuil de confiance en direct
-- **m** : change de modèle · **p** : émulation Pi on/off · **s** : capture dans `captures/` · **q** : quitter
-- RAM plafonnée à 8 Go comme le Pi 5 (`--max-ram-gb`). macOS ignore les limites
-  noyau, donc la RAM réelle est vérifiée à chaque frame et le programme s'arrête
-  proprement au-delà ; sous Linux, une vraie limite noyau s'ajoute.
-  Consommation mesurée : ~270 Mo avec deux modèles chargés.
+---
 
-Au premier lancement, macOS demande l'accès à la caméra pour Terminal / VS Code :
-accepte, puis relance. Une autre caméra : `--camera 1`.
+## 3. Fonctionnement des alertes mail
 
-### Émulation des performances du Pi 5 (activée par défaut)
+Quand le drone détecte une **nouvelle victime** :
 
-`mac_demo.py` bride le Mac comme un Pi 5 8 Go : 4 threads, 8 Go de RAM max, caméra
-640x480, et surtout **le rythme d'images du Pi** : chaque frame est calculée
-normalement puis la boucle attend jusqu'au temps qu'aurait mis le Pi. FPS, latence et
-images sautées sont donc ceux du Pi. `--no-pi` coupe l'émulation au lancement.
+```
+Caméra → YOLO détecte une personne → GPS donne la position →
+    → Photo annotée sauvegardée (EXIF date + GPS)
+    → JSON de la détection créé :
+        {
+          "Nombre de victimes": 1,
+          "Localisation": [48.8520570, 2.3522000],
+          "Heure": "2025-12-17-14-03-22",
+          "Etat": "en_attente"
+        }
+    → Mail envoyé avec la photo + le JSON en pièces jointes
+    → Dossier uploadé sur Google Drive (si rclone configuré)
+```
 
-| Modèle (ONNX) | Pi 5, 640 | Pi 5, 320 |
-|---|---|---|
-| YOLO26n (et HERIDAL fine-tuné) | ≈ 7.4 FPS | ≈ 26 FPS |
-| YOLOv8n | ≈ 5.0 FPS | ≈ 17 FPS |
+**Format du mail reçu :**
+- **Objet** : date et heure de la détection
+- **Corps** : nombre de victimes, état, localisation GPS (avec lien Google Maps)
+- **Pièces jointes** : `photo_HH-MM-SS.png` + `victimes.json`
 
-Ce sont des **estimations** (inférence YOLO26n 640 : chiffres officiels Ultralytics ;
-le reste est extrapolé, voir [`yolo_pi/pi_emulation.py`](yolo_pi/pi_emulation.py)).
-Pour avoir les temps réels de ton Pi :
+**Côté réception**, le mail peut être :
+- Lu directement dans la boîte mail
+- Extrait automatiquement avec `gestion_donnees/mail/mail.py` (décompresse un .eml)
+- Visualisé dans l'application `gestion_donnees/appli/appli_victime.py`
+
+---
+
+## 4. Application de suivi des victimes (`gestion_donnees/`)
+
+Interface graphique (Tkinter) pour visualiser les alertes reçues :
 
 ```bash
-# sur le Pi
-python benchmark.py --model models/yolo26n_640.onnx --save-profile pi_profile.json
-python benchmark.py --model models/yolo26n_320.onnx --save-profile pi_profile.json
-# copie pi_profile.json sur le Mac, puis
-python mac_demo.py --pi-profile pi_profile.json     # le panneau affiche "mesuré sur Pi"
+cd gestion_donnees/appli/
+python appli_victime.py                    # lit le dossier image_victime/ à côté
+python appli_victime.py /chemin/vers/dossier # un autre dossier d'images
 ```
 
-## 6. Benchmark
+**Fonctionnalités :**
+- Miniatures des photos avec données EXIF (date, GPS)
+- Deux onglets : **En attente** / **Secourues**
+- Bouton « Victimes secourues » pour marquer une victime comme prise en charge
+- Tri par urgence (ancienneté de la détection)
+- Rafraîchissement automatique toutes les 30 secondes
+- Clic sur le GPS → ouvre Google Maps
+
+**Dépendance :** `pip install Pillow`
+
+---
+
+## 5. Gestion des mails (`gestion_donnees/mail/`)
+
+| Script | Rôle |
+|---|---|
+| `mail.py` | Extrait les pièces jointes d'un fichier .eml dans un dossier |
+| `envoi_mail.py` | Envoie un mail avec photo + JSON (test manuel) |
+| `connexion_mail.py` | Se connecte à la boîte IMAP et télécharge les pièces jointes |
 
 ```bash
-# Calcul seul, reproductible (image fixe en boucle) : pour comparer modèles et backends
-python benchmark.py --model models/yolo26n_640.onnx
-python benchmark.py --model models/yolo26n_320.onnx
-python benchmark.py --model models/yolo26n_ncnn_model_320
+# Extraire un mail reçu (.eml) dans un dossier
+python gestion_donnees/mail/mail.py -d mon_dossier mail_recu.eml
 
-# Pipeline réel avec la webcam
-python benchmark.py --model models/yolo26n_640.onnx --source camera
+# Tester l'envoi d'un mail
+python gestion_donnees/mail/envoi_mail.py
 ```
 
-10 frames de chauffe puis 100 frames mesurées. Résultat : FPS moyens, latence
-moyenne / p50 / p95, et le temps de chaque étape.
+---
 
-Mesures de référence sur un Mac Apple Silicon (image `bus.jpg`). **Le Pi 5 sera
-nettement plus lent** : lance le benchmark sur le Pi pour avoir tes vrais chiffres.
+## 6. Modèles disponibles (`models/`)
 
-| Modèle | FPS moyen | Inférence |
+| Modèle | Taille | Usage |
 |---|---|---|
-| YOLO26n ONNX 640 | 66.8 | 12.9 ms |
-| YOLO26n ONNX 320 | 225 | 3.9 ms |
-| YOLO26n NCNN 320 | 250 | 3.4 ms |
-| YOLOv8n ONNX 640 | 44.6 | 19.7 ms |
+| `yolo26n_640.onnx` | 640×640 | Précision max (défaut Pi) |
+| `yolo26n_320.onnx` | 320×320 | Rapide (objets proches) |
+| `yolov8n_640.onnx` | 640×640 | Alternative YOLOv8n |
+| `heridal_v1_640.onnx` | 640×640 | Fine-tuné HERIDAL (personnes vues de drone) |
+| `*_ncnn_model_*/` | NCNN | Backend NCNN (plus rapide sur ARM) |
 
-L'inférence représente environ 90 % du temps : c'est là qu'il faut agir
-(résolution, backend), pas sur le code Python autour.
+Pour exporter un nouveau modèle : voir `simulation/train.py` et `requirements-export.txt`.
 
-## Pour aller plus vite sur le Pi
+---
 
-1. Backend NCNN (≈ 2x plus rapide qu'ONNX Runtime sur le Pi 5 d'après Ultralytics).
-2. `320` au lieu de `640` — sauf pour HERIDAL, où les personnes sont trop petites.
-3. Webcam en 640x480 MJPG (défaut) : inutile de capturer en 1080p.
-4. Refroidissement actif, alimentation officielle 27 W.
+## 7. Flux de données complet
+
+```
+┌─────────────┐     ┌──────────────┐     ┌─────────────────┐     ┌──────────────┐
+│  Drone RPi5 │────→│  Détection    │────→│  Nouvelle       │────→│  Mail avec   │
+│  + caméra   │     │  YOLO + GPS   │     │  victime détectée│     │  photo + GPS │
+│  + GPS      │     │              │     │                 │     │              │
+└─────────────┘     └──────────────┘     └─────────────────┘     └──────┬───────┘
+                                                                           │
+                              ┌────────────────────────────────────────────┘
+                              ▼
+                    ┌─────────────────┐     ┌──────────────────────────┐
+                    │  Boîte mail     │────→│  appli_victime.py        │
+                    │  (réception)   │     │  (suivi En attente /     │
+                    └─────────────────┘     │   Secourues)             │
+                                            └──────────────────────────┘
+```
+
+---
+
+## Licence et crédits
+
+- Dataset HERIDAL : [Roboflow](https://universe.roboflow.com/drone-internship/heridal-human-detection) (CC BY 4.0)
+- YOLO : [Ultralytics](https://github.com/ultralytics/ultralytics)
